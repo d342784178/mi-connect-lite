@@ -402,6 +402,26 @@ pub fn run_mirror_blocking(
     )
 }
 
+/// Like [`run_mirror_blocking`], but also forwards decoded audio access units.
+pub fn run_mirror_blocking_with_audio(
+    options: &MirrorOptions,
+    stop: &AtomicBool,
+    input_rx: Option<&mpsc::Receiver<MirrorInputCommand>>,
+    on_video: impl Fn(VideoAccessUnit) + Send + Sync + 'static,
+    on_audio: impl Fn(AudioAccessUnit) + Send + Sync + 'static,
+    on_state: impl FnMut(MirrorStateEvent),
+) -> Result<(), Box<dyn std::error::Error>> {
+    run_mirror_with_audio(
+        options,
+        stop,
+        input_rx,
+        &mpsc::channel().1,
+        on_video,
+        on_audio,
+        on_state,
+    )
+}
+
 #[allow(clippy::too_many_lines)]
 fn run_mirror_with_audio(
     options: &MirrorOptions,

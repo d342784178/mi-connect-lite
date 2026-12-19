@@ -4,6 +4,7 @@
 //! Long-running work (send and mirror) runs on worker threads so status and
 //! discovery stay responsive.
 
+use base64::Engine as _;
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -178,6 +179,7 @@ fn handle_mirror_start(id: &Value, request: Value, runtime: Arc<Runtime>) -> Res
         .get("sync_clipboard")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let media = request.get("media").and_then(Value::as_bool).unwrap_or(false);
     let bundle = load_bundle();
     let did = resolve_identity(bundle.as_ref())?;
     let name = field_string(&request, "name").unwrap_or_else(platform::cli_default_device_name);
@@ -207,18 +209,44 @@ fn handle_mirror_start(id: &Value, request: Value, runtime: Arc<Runtime>) -> Res
                 sync_clipboard,
             };
             let video_mirror_id = mirror_id;
+            let audio_mirror_id = mirror_id;
             let state_mirror_id = mirror_id;
-            native_mirror::run_mirror_blocking(
+            native_mirror::run_mirror_blocking_with_audio(
                 &options,
                 &stop,
                 None,
                 move |unit| {
-                    if unit.is_keyframe {
+                    if media {
+                        event(json!({
+                            "event": "mirror_video",
+                            "mirror_id": video_mirror_id,
+                            "codec": format!("{:?}", unit.codec),
+                            "key": unit.is_keyframe,
+                            "pts": unit.pts_90khz,
+                            "bytes": unit.annex_b.len(),
+                            "data": base64::engine::general_purpose::STANDARD.encode(&unit.annex_b),
+                        }));
+                    } else if unit.is_keyframe {
                         event(json!({
                             "event": "mirror_keyframe",
                             "mirror_id": video_mirror_id,
                             "codec": format!("{:?}", unit.codec),
                             "bytes": unit.annex_b.len(),
+                        }));
+                    }
+                },
+                move |unit| {
+                    if media {
+                        event(json!({
+                            "event": "mirror_audio",
+                            "mirror_id": audio_mirror_id,
+                            "codec": format!("{:?}", unit.codec),
+                            "sample_rate": unit.sample_rate,
+                            "channels": unit.channels,
+                            "frame_count": unit.frame_count,
+                            "pts": unit.pts_90khz,
+                            "bytes": unit.data.len(),
+                            "data": base64::engine::general_purpose::STANDARD.encode(&unit.data),
                         }));
                     }
                 },
