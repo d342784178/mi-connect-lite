@@ -5,15 +5,16 @@
 //! discovery stay responsive.
 
 use base64::Engine as _;
+use std::collections::HashMap;
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use mc_daemon::native_mirror::MirrorInputCommand;
+use mc_core::mirror::{AppDisplayScale, initial_app_viewport, normalize_app_viewport};
+use mc_daemon::native_mirror::{MirrorController, MirrorInputCommand, MirrorStateEvent};
 use mc_daemon::{VERSION, native_mirror, native_send, platform};
 use mc_identity::account::AccountMaterial;
 use mc_identity::cloud_cert::IdentityCertBundle;
@@ -22,20 +23,22 @@ use mc_proto::did::DidShort;
 use serde_json::{json, Value};
 
 static NEXT_MIRROR: AtomicU64 = AtomicU64::new(1);
+static NEXT_APP: AtomicU64 = AtomicU64::new(1);
 
-type MirrorStop = Arc<AtomicBool>;
-
-/// One live mirror session: the stop flag plus the input command sender.
-/// Keeping them together avoids a race window between the two when a session
-/// is replaced, stopped, or finishes on its own.
+/// One live whole-screen mirror session.
+///
+/// `controller` is filled in by the worker once peer discovery completes.
+/// Until then the handle only reserves the id, so a `mirror_stop` arriving
+/// during discovery still cancels that session (the worker notices the entry
+/// is gone and discards the controller it just created).
 struct MirrorHandle {
-    stop: MirrorStop,
-    input_tx: mpsc::Sender<MirrorInputCommand>,
+    controller: Option<MirrorController>,
     mirror_id: u64,
 }
 
 struct Runtime {
     mirror: Mutex<Option<MirrorHandle>>,
+    apps: Mutex<HashMap<u64, MirrorController>>,
 }
 
 fn emit(value: &Value) {
@@ -186,14 +189,31 @@ fn handle_send(id: &Value, request: Value) -> Result<(), String> {
     Ok(())
 }
 
-fn stop_mirror(runtime: &Runtime) {
-    if let Ok(mut guard) = runtime.mirror.lock() {
-        if let Some(handle) = guard.take() {
-            handle.stop.store(true, Ordering::Release);
-            // Dropping input_tx here closes the channel so the worker's
-            // recv_timeout returns Disconnected and exits its input loop.
-        }
+/// Tears down the active whole-screen handle and reports whether one existed.
+/// Dropping the controller signals `stop` and joins its worker, which may still
+/// be inside the handshake deadline, so the drop runs off-thread to keep the
+/// RPC loop responsive and to avoid holding the runtime lock during a join.
+fn stop_mirror(runtime: &Runtime) -> bool {
+    let taken = if let Ok(mut guard) = runtime.mirror.lock() {
+        guard.take()
+    } else {
+        None
+    };
+    let stopped = taken.is_some();
+    if let Some(handle) = taken {
+        thread::spawn(move || drop(handle));
     }
+    stopped
+}
+
+/// Same as [`stop_mirror`], for every application sub-screen.
+fn stop_apps(runtime: &Runtime) {
+    let taken = if let Ok(mut guard) = runtime.apps.lock() {
+        std::mem::take(&mut *guard)
+    } else {
+        HashMap::new()
+    };
+    thread::spawn(move || drop(taken));
 }
 
 fn handle_mirror_start(id: &Value, request: Value, runtime: Arc<Runtime>) -> Result<(), String> {
@@ -210,22 +230,24 @@ fn handle_mirror_start(id: &Value, request: Value, runtime: Arc<Runtime>) -> Res
     let did = resolve_identity(bundle.as_ref())?;
     let name = field_string(&request, "name").unwrap_or_else(platform::cli_default_device_name);
     let mirror_id = NEXT_MIRROR.fetch_add(1, Ordering::Relaxed);
-    let stop = Arc::new(AtomicBool::new(false));
-    let (input_tx, input_rx) = mpsc::channel::<MirrorInputCommand>();
+    // Reserve the session id synchronously so mirror_stop can cancel it even
+    // while peer discovery is still running on the worker.
     {
         let mut guard = runtime.mirror.lock().map_err(|_| "mirror lock poisoned".to_owned())?;
         if let Some(previous) = guard.replace(MirrorHandle {
-            stop: Arc::clone(&stop),
-            input_tx,
+            controller: None,
             mirror_id,
         }) {
-            previous.stop.store(true, Ordering::Release);
+            // A previous session may have a controller mid-handshake; tear it
+            // down off-thread so a new mirror_start never blocks on its join.
+            thread::spawn(move || drop(previous));
         }
     }
     reply(id, json!({"mirror_id": mirror_id, "starting": true}));
-    let runtime_for_cleanup = Arc::clone(&runtime);
+
+    let worker_rt = Arc::clone(&runtime);
     thread::spawn(move || {
-        let result = resolve_peer(did, target.as_deref(), 5).and_then(|peer| {
+        let outcome = resolve_peer(did, target.as_deref(), 5).and_then(|peer| {
             let options = native_mirror::MirrorOptions {
                 identity: did,
                 name,
@@ -240,18 +262,17 @@ fn handle_mirror_start(id: &Value, request: Value, runtime: Arc<Runtime>) -> Res
                 on_file_received: None,
                 sync_clipboard,
             };
-            let video_mirror_id = mirror_id;
-            let audio_mirror_id = mirror_id;
-            let state_mirror_id = mirror_id;
-            native_mirror::run_mirror_blocking_with_audio(
-                &options,
-                &stop,
-                Some(&input_rx),
+            let state_rt = Arc::clone(&worker_rt);
+            // MirrorController owns the windows channel that application
+            // sub-screens need. Its worker emits `Stopped` for both clean
+            // shutdown and errors, which is where mirror_done is emitted.
+            let controller = MirrorController::start_with_audio(
+                options,
                 move |unit| {
                     if media {
                         event(json!({
                             "event": "mirror_video",
-                            "mirror_id": video_mirror_id,
+                            "mirror_id": mirror_id,
                             "codec": format!("{:?}", unit.codec),
                             "key": unit.is_keyframe,
                             "pts": unit.pts_90khz,
@@ -261,7 +282,7 @@ fn handle_mirror_start(id: &Value, request: Value, runtime: Arc<Runtime>) -> Res
                     } else if unit.is_keyframe {
                         event(json!({
                             "event": "mirror_keyframe",
-                            "mirror_id": video_mirror_id,
+                            "mirror_id": mirror_id,
                             "codec": format!("{:?}", unit.codec),
                             "bytes": unit.annex_b.len(),
                         }));
@@ -271,7 +292,7 @@ fn handle_mirror_start(id: &Value, request: Value, runtime: Arc<Runtime>) -> Res
                     if media {
                         event(json!({
                             "event": "mirror_audio",
-                            "mirror_id": audio_mirror_id,
+                            "mirror_id": mirror_id,
                             "codec": format!("{:?}", unit.codec),
                             "sample_rate": unit.sample_rate,
                             "channels": unit.channels,
@@ -283,41 +304,75 @@ fn handle_mirror_start(id: &Value, request: Value, runtime: Arc<Runtime>) -> Res
                     }
                 },
                 move |state| {
+                    let stopped_reason = match &state {
+                        MirrorStateEvent::Stopped { reason } => Some(reason.clone()),
+                        _ => None,
+                    };
                     event(json!({
                         "event": "mirror_state",
-                        "mirror_id": state_mirror_id,
+                        "mirror_id": mirror_id,
                         "state": state,
                     }));
+                    if let Some(reason) = stopped_reason {
+                        if reason == "stopped" {
+                            event(json!({"event": "mirror_done", "mirror_id": mirror_id, "ok": true}));
+                        } else {
+                            event(json!({
+                                "event": "mirror_done",
+                                "mirror_id": mirror_id,
+                                "ok": false,
+                                "error": reason,
+                            }));
+                        }
+                        // Dropping the controller joins the mirror worker, so
+                        // cleanup must run off that worker to avoid self-join.
+                        let cleanup_rt = Arc::clone(&state_rt);
+                        thread::spawn(move || {
+                            if let Ok(mut guard) = cleanup_rt.mirror.lock() {
+                                if guard.as_ref().is_some_and(|h| h.mirror_id == mirror_id) {
+                                    guard.take();
+                                }
+                            }
+                        });
+                    }
                 },
-            )
-            .map_err(|error| error.to_string())
-        });
-        // A session that ends on its own (duration elapsed or error) must
-        // release its handle; otherwise a stale input sender would linger and
-        // a later mirror_input could target a dead session.
-        if let Ok(mut guard) = runtime_for_cleanup.mirror.lock() {
-            if guard.as_ref().is_some_and(|h| h.mirror_id == mirror_id) {
-                guard.take();
+            );
+            let mut pending = Some(controller);
+            if let Ok(mut guard) = worker_rt.mirror.lock() {
+                if guard
+                    .as_ref()
+                    .is_some_and(|h| h.mirror_id == mirror_id && h.controller.is_none())
+                {
+                    if let Some(handle) = guard.as_mut() {
+                        handle.controller = pending.take();
+                    }
+                }
             }
-        }
-        match result {
-            Ok(()) => event(json!({"event": "mirror_done", "mirror_id": mirror_id, "ok": true})),
-            Err(error) => event(json!({"event": "mirror_done", "mirror_id": mirror_id, "ok": false, "error": error})),
+            // If the session was stopped or replaced during discovery, the
+            // controller is dropped here (on this worker, not the mirror
+            // worker) and its Drop tears down the newly started mirror.
+            drop(pending);
+            Ok(())
+        });
+        if let Err(error) = outcome {
+            event(json!({
+                "event": "mirror_done",
+                "mirror_id": mirror_id,
+                "ok": false,
+                "error": error,
+            }));
+            if let Ok(mut guard) = worker_rt.mirror.lock() {
+                if guard.as_ref().is_some_and(|h| h.mirror_id == mirror_id) {
+                    guard.take();
+                }
+            }
         }
     });
     Ok(())
 }
 
 fn handle_mirror_stop(id: &Value, runtime: &Runtime) {
-    let stopped = runtime
-        .mirror
-        .lock()
-        .ok()
-        .and_then(|mut guard| guard.take())
-        .is_some_and(|handle| {
-            handle.stop.store(true, Ordering::Release);
-            true
-        });
+    let stopped = stop_mirror(runtime);
     reply(id, json!({"stopped": stopped}));
 }
 
@@ -398,11 +453,158 @@ fn handle_mirror_input(id: &Value, request: &Value, runtime: &Runtime) -> Result
             return Err(format!("mirror_id mismatch: active {}, got {want}", handle.mirror_id));
         }
     }
-    handle
-        .input_tx
-        .send(cmd)
-        .map_err(|_| "mirror input channel closed".to_owned())?;
+    let controller = handle
+        .controller
+        .as_ref()
+        .ok_or_else(|| "mirror session is still starting".to_owned())?;
+    if !controller.send_input(cmd) {
+        return Err("mirror input channel closed".to_owned());
+    }
     reply(id, json!({"sent": true}));
+    Ok(())
+}
+
+/// Queries the phone's recent applications. The same-account service-channel
+/// handshake can take ~6 seconds, so it runs on a worker thread and replies
+/// there, keeping the RPC loop responsive.
+fn handle_mirror_recent(id: &Value, request: Value) -> Result<(), String> {
+    let target = field_string(&request, "to");
+    let name = field_string(&request, "name").unwrap_or_else(platform::cli_default_device_name);
+    let bundle = load_bundle();
+    let did = resolve_identity(bundle.as_ref())?;
+    let reply_id = id.clone();
+    thread::spawn(move || {
+        let outcome = resolve_peer(did, target.as_deref(), 5).and_then(|peer| {
+            let options = native_mirror::MirrorOptions {
+                identity: did,
+                name,
+                peer,
+                identity_bundle: bundle,
+                width: 1080,
+                height: 2400,
+                duration: None,
+                trust_rsa_pub_pkcs1: None,
+                touch_id_available: false,
+                inbox_dir: None,
+                on_file_received: None,
+                sync_clipboard: false,
+            };
+            native_mirror::query_recent(&options).map_err(|error| error.to_string())
+        });
+        match outcome {
+            Ok(apps) => reply(&reply_id, json!({"apps": apps})),
+            Err(error) => fail(&reply_id, &error),
+        }
+    });
+    Ok(())
+}
+
+/// Opens an application sub-screen inside the active whole-screen mirror.
+/// Each sub-screen gets its own id and an independent controller in `Runtime.apps`.
+fn handle_mirror_app_start(id: &Value, request: &Value, runtime: Arc<Runtime>) -> Result<(), String> {
+    let package = field_string(request, "package").unwrap_or_default();
+    if package.is_empty() {
+        return Err("mirror_app_start requires a package".to_owned());
+    }
+    let width = field_u32(request, "width", 0);
+    let height = field_u32(request, "height", 0);
+    let density = field_u32(request, "density", 0);
+    let viewport = if width > 0 && height > 0 {
+        normalize_app_viewport(width, height, density)
+    } else {
+        initial_app_viewport(AppDisplayScale::default())
+    };
+    let app_id = NEXT_APP.fetch_add(1, Ordering::Relaxed);
+
+    let video_app_id = app_id;
+    let audio_app_id = app_id;
+    let state_app_id = app_id;
+    let video_pkg = package.clone();
+    let audio_pkg = package.clone();
+    let state_pkg = package.clone();
+    let state_rt = Arc::clone(&runtime);
+
+    let child = {
+        let guard = runtime.mirror.lock().map_err(|_| "mirror lock poisoned".to_owned())?;
+        let handle = guard
+            .as_ref()
+            .ok_or_else(|| "请从主投屏窗口打开应用：主投屏未启动".to_owned())?;
+        let controller = handle
+            .controller
+            .as_ref()
+            .ok_or_else(|| "主投屏尚未就绪，请稍后重试".to_owned())?;
+        controller.open_window_with_viewport(
+            package.clone(),
+            viewport,
+            move |unit| {
+                event(json!({
+                    "event": "mirror_app_video",
+                    "app_id": video_app_id,
+                    "package": video_pkg,
+                    "codec": format!("{:?}", unit.codec),
+                    "key": unit.is_keyframe,
+                    "pts": unit.pts_90khz,
+                    "bytes": unit.annex_b.len(),
+                    "data": base64::engine::general_purpose::STANDARD.encode(&unit.annex_b),
+                }));
+            },
+            move |unit| {
+                event(json!({
+                    "event": "mirror_app_audio",
+                    "app_id": audio_app_id,
+                    "package": audio_pkg,
+                    "codec": format!("{:?}", unit.codec),
+                    "sample_rate": unit.sample_rate,
+                    "channels": unit.channels,
+                    "pts": unit.pts_90khz,
+                    "bytes": unit.data.len(),
+                    "data": base64::engine::general_purpose::STANDARD.encode(&unit.data),
+                }));
+            },
+            move |state| {
+                let stopped = matches!(&state, MirrorStateEvent::Stopped { .. });
+                event(json!({
+                    "event": "mirror_app_state",
+                    "app_id": state_app_id,
+                    "package": state_pkg,
+                    "state": state,
+                }));
+                if stopped {
+                    // The sub-screen worker emits Stopped; cleanup must run on
+                    // another thread because dropping the controller joins it.
+                    let cleanup_rt = Arc::clone(&state_rt);
+                    thread::spawn(move || {
+                        if let Ok(mut guard) = cleanup_rt.apps.lock() {
+                            guard.remove(&state_app_id);
+                        }
+                    });
+                }
+            },
+        )?
+    };
+    {
+        let mut apps = runtime.apps.lock().map_err(|_| "apps lock poisoned".to_owned())?;
+        let _ = apps.insert(app_id, child);
+    }
+    reply(id, json!({"app_id": app_id, "package": package}));
+    Ok(())
+}
+
+fn handle_mirror_app_stop(id: &Value, request: &Value, runtime: &Runtime) -> Result<(), String> {
+    let app_id = request
+        .get("app_id")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| "mirror_app_stop requires app_id".to_owned())?;
+    let taken = if let Ok(mut guard) = runtime.apps.lock() {
+        guard.remove(&app_id)
+    } else {
+        return Err("apps lock poisoned".to_owned());
+    };
+    let stopped = taken.is_some();
+    if let Some(controller) = taken {
+        thread::spawn(move || drop(controller));
+    }
+    reply(id, json!({"stopped": stopped}));
     Ok(())
 }
 
@@ -437,8 +639,24 @@ fn dispatch(runtime: &Arc<Runtime>, request: Value) {
                 fail(&id, &error);
             }
         }
+        "mirror_recent" => {
+            if let Err(error) = handle_mirror_recent(&id, request) {
+                fail(&id, &error);
+            }
+        }
+        "mirror_app_start" => {
+            if let Err(error) = handle_mirror_app_start(&id, &request, Arc::clone(runtime)) {
+                fail(&id, &error);
+            }
+        }
+        "mirror_app_stop" => {
+            if let Err(error) = handle_mirror_app_stop(&id, &request, runtime) {
+                fail(&id, &error);
+            }
+        }
         "shutdown" => {
             stop_mirror(runtime);
+            stop_apps(runtime);
             reply(&id, json!({"bye": true}));
         }
         other => fail(&id, &format!("unknown command `{other}`")),
@@ -449,6 +667,7 @@ fn dispatch(runtime: &Arc<Runtime>, request: Value) {
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let runtime = Arc::new(Runtime {
         mirror: Mutex::new(None),
+        apps: Mutex::new(HashMap::new()),
     });
     let stdin = io::stdin();
     for line in stdin.lock().lines() {
@@ -473,5 +692,6 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     stop_mirror(&runtime);
+    stop_apps(&runtime);
     Ok(())
 }
