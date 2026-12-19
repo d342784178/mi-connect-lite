@@ -38,7 +38,7 @@ struct MirrorHandle {
 
 struct Runtime {
     mirror: Mutex<Option<MirrorHandle>>,
-    apps: Mutex<HashMap<u64, MirrorController>>,
+    apps: Arc<Mutex<HashMap<u64, MirrorController>>>,
 }
 
 fn emit(value: &Value) {
@@ -446,6 +446,20 @@ fn handle_mirror_input(id: &Value, request: &Value, runtime: &Runtime) -> Result
         },
         other => return Err(format!("unknown input action `{other}`")),
     };
+    // A sub-screen player sends its own `app_id`; route the command to that
+    // controller. Without `app_id` the command targets the whole-screen mirror
+    // exactly as before.
+    if let Some(app_id) = request.get("app_id").and_then(Value::as_u64) {
+        let apps = runtime.apps.lock().map_err(|_| "apps lock poisoned".to_owned())?;
+        let controller = apps
+            .get(&app_id)
+            .ok_or_else(|| format!("no active application sub-screen {app_id}"))?;
+        if !controller.send_input(cmd) {
+            return Err("application input channel closed".to_owned());
+        }
+        reply(id, json!({"sent": true}));
+        return Ok(());
+    }
     let guard = runtime.mirror.lock().map_err(|_| "mirror lock poisoned".to_owned())?;
     let handle = guard.as_ref().ok_or_else(|| "no active mirror session".to_owned())?;
     if let Some(want) = wanted_id {
@@ -522,7 +536,7 @@ fn handle_mirror_app_start(id: &Value, request: &Value, runtime: Arc<Runtime>) -
     let video_pkg = package.clone();
     let audio_pkg = package.clone();
     let state_pkg = package.clone();
-    let state_rt = Arc::clone(&runtime);
+    let state_apps = Arc::clone(&runtime.apps);
 
     let child = {
         let guard = runtime.mirror.lock().map_err(|_| "mirror lock poisoned".to_owned())?;
@@ -572,9 +586,9 @@ fn handle_mirror_app_start(id: &Value, request: &Value, runtime: Arc<Runtime>) -
                 if stopped {
                     // The sub-screen worker emits Stopped; cleanup must run on
                     // another thread because dropping the controller joins it.
-                    let cleanup_rt = Arc::clone(&state_rt);
+                    let cleanup_apps = Arc::clone(&state_apps);
                     thread::spawn(move || {
-                        if let Ok(mut guard) = cleanup_rt.apps.lock() {
+                        if let Ok(mut guard) = cleanup_apps.lock() {
                             guard.remove(&state_app_id);
                         }
                     });
@@ -667,7 +681,7 @@ fn dispatch(runtime: &Arc<Runtime>, request: Value) {
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let runtime = Arc::new(Runtime {
         mirror: Mutex::new(None),
-        apps: Mutex::new(HashMap::new()),
+        apps: Arc::new(Mutex::new(HashMap::new())),
     });
     let stdin = io::stdin();
     for line in stdin.lock().lines() {
