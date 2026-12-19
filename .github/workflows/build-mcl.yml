@@ -1,0 +1,53 @@
+name: Build mcl sidecar
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "sidecar-v*"
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    env:
+      CARGO_TARGET_DIR: C:\mcl-target
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: mcl-sidecar-windows
+
+      - name: Ensure NASM
+        shell: pwsh
+        run: |
+          if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) {
+            choco install nasm -y --no-progress
+            Add-Content -Path $env:GITHUB_PATH -Value "C:\Program Files\NASM"
+          }
+
+      - name: Build mcl.exe
+        shell: pwsh
+        run: |
+          cargo build --locked --release -p mc-daemon --bin mcl
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $exe = Join-Path $env:CARGO_TARGET_DIR "release\mcl.exe"
+          if (-not (Test-Path -LiteralPath $exe)) { throw "missing mcl.exe: $exe" }
+          & $exe --version
+          Get-FileHash -LiteralPath $exe -Algorithm SHA256
+
+      - name: Upload mcl.exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: mcl-windows-x86_64
+          path: C:/mcl-target/release/mcl.exe
+          if-no-files-found: error
