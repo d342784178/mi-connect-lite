@@ -5,6 +5,7 @@
 //! inspectable; later milestones add `discover`, `import`, `receive` and
 //! `serve` subcommands on top of the same skeleton.
 
+mod rpc;
 mod service;
 
 use std::process::ExitCode;
@@ -125,6 +126,12 @@ fn run_command(args: &[String]) -> ExitCode {
         }
         "serve" => {
             if let Err(error) = serve(args) {
+                eprintln!("mcl: {error}");
+                return ExitCode::FAILURE;
+            }
+        }
+        "rpc" => {
+            if let Err(error) = rpc::run() {
                 eprintln!("mcl: {error}");
                 return ExitCode::FAILURE;
             }
@@ -376,6 +383,7 @@ fn print_help() {
     println!("    config      show the configuration (--init writes a default file)");
     println!("    install     install and load the launchd agent");
     println!("    serve       run the background service (--once for a single pass)");
+    println!("    rpc         run the JSON-lines control surface on stdin/stdout");
     println!("    status      show service state");
     println!("    uninstall   unload and remove the launchd agent");
     println!("    advertise   publish this Mac as a lyra peer (Ctrl-C to stop)");
